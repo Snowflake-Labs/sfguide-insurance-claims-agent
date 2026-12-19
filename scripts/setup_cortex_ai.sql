@@ -13,30 +13,39 @@ PARSED_CLAIM_NOTES (
 
 INSERT INTO PARSED_CLAIM_NOTES (FILENAME, EXTRACTED_CONTENT, CLAIM_NO)
 SELECT
-    t1.RELATIVE_PATH AS FILENAME,
-    t1.EXTRACTED_CONTENT,
-    flattened.value:answer::VARCHAR AS CLAIM_NO
+    t2.RELATIVE_PATH AS FILENAME,
+    t2.EXTRACTED_CONTENT,
+    NULLIF(t2.extracted:response:claim_no::VARCHAR, 'None') AS CLAIM_NO
 FROM
     (
         SELECT
-            RELATIVE_PATH,
-            TO_VARCHAR(
-                SNOWFLAKE.CORTEX.PARSE_DOCUMENT(
-                    '@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence',
-                    RELATIVE_PATH,
-                    {'mode': 'OCR'}
-                ):content
-            ) AS EXTRACTED_CONTENT
+            t1.RELATIVE_PATH,
+            t1.EXTRACTED_CONTENT,
+            AI_EXTRACT(
+                text => t1.EXTRACTED_CONTENT,
+                responseFormat => {'claim_no': 'What is the claim number?'},
+                scores => TRUE
+            ) AS extracted
         FROM
-            DIRECTORY('@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence')
-        WHERE
-            RELATIVE_PATH LIKE '%Claim_Note%'
-    ) AS t1,
-    LATERAL FLATTEN(
-        input => SNOWFLAKE.CORTEX.EXTRACT_ANSWER(t1.EXTRACTED_CONTENT, 'What is the claim number?')
-    ) AS flattened
+            (
+                SELECT
+                    RELATIVE_PATH,
+                    TO_VARCHAR(
+                        SNOWFLAKE.CORTEX.PARSE_DOCUMENT(
+                            '@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence',
+                            RELATIVE_PATH,
+                            {'mode': 'OCR'}
+                        ):content
+                    ) AS EXTRACTED_CONTENT
+                FROM
+                    DIRECTORY('@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence')
+                WHERE
+                    RELATIVE_PATH LIKE '%Claim_Note%'
+            ) AS t1
+    ) AS t2
 WHERE
-    flattened.value:score::NUMBER >= 0.5;
+    NULLIF(t2.extracted:response:claim_no::VARCHAR, 'None') IS NOT NULL
+    AND t2.extracted:scoring:scores:claim_no:score::FLOAT >= 0.5;
 
 CREATE OR REPLACE TABLE PARSED_GUIDELINES (
     FILENAME VARCHAR(255),
@@ -69,31 +78,39 @@ CREATE OR REPLACE TABLE PARSED_INVOICES (
 
 INSERT INTO PARSED_INVOICES (FILENAME, EXTRACTED_CONTENT, CLAIM_NO)
 SELECT
-    t1.RELATIVE_PATH,
-    t1.EXTRACTED_CONTENT,
-    -- Extract the answer from the flattened JSON object
-    flattened.value:answer::VARCHAR AS CLAIM_NO
+    t2.RELATIVE_PATH,
+    t2.EXTRACTED_CONTENT,
+    NULLIF(t2.extracted:response:claim_no::VARCHAR, 'None') AS CLAIM_NO
 FROM
     (
         SELECT
-            RELATIVE_PATH,
-            TO_VARCHAR(
-                SNOWFLAKE.CORTEX.PARSE_DOCUMENT(
-                    '@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence',
-                    RELATIVE_PATH,
-                    {'mode': 'OCR'}
-                ):content
-            ) AS EXTRACTED_CONTENT
+            t1.RELATIVE_PATH,
+            t1.EXTRACTED_CONTENT,
+            AI_EXTRACT(
+                text => t1.EXTRACTED_CONTENT,
+                responseFormat => {'claim_no': 'What is the claim no?'},
+                scores => TRUE
+            ) AS extracted
         FROM
-            DIRECTORY('@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence')
-        WHERE
-            RELATIVE_PATH LIKE '%invoice%'
-    ) AS t1,
-    LATERAL FLATTEN(
-        input => SNOWFLAKE.CORTEX.EXTRACT_ANSWER(t1.EXTRACTED_CONTENT, 'What is the claim no?')
-    ) AS flattened
+            (
+                SELECT
+                    RELATIVE_PATH,
+                    TO_VARCHAR(
+                        SNOWFLAKE.CORTEX.PARSE_DOCUMENT(
+                            '@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence',
+                            RELATIVE_PATH,
+                            {'mode': 'OCR'}
+                        ):content
+                    ) AS EXTRACTED_CONTENT
+                FROM
+                    DIRECTORY('@INSURANCE_CLAIMS_DEMO.loss_claims.loss_evidence')
+                WHERE
+                    RELATIVE_PATH LIKE '%invoice%'
+            ) AS t1
+    ) AS t2
 WHERE
-    flattened.value:score::NUMBER >= 0.5;
+    NULLIF(t2.extracted:response:claim_no::VARCHAR, 'None') IS NOT NULL
+    AND t2.extracted:scoring:scores:claim_no:score::FLOAT >= 0.5;
 
 ----- chunk data in claim notes and guidelines -----
 
@@ -170,29 +187,33 @@ LANGUAGE SQL
 AS '
     WITH classification_result AS (
         SELECT AI_EXTRACT(
-            TO_FILE(stage_name, file_name),
-            [
-                ''What type of document is this? Classify as one of: Invoice, Evidence Image, Medical Bill, Insurance Claim, Policy Document, Correspondence, Legal Document, Financial Statement, Other''
-            ]
-        ) as classification_data
+            file => TO_FILE(stage_name, file_name),
+            responseFormat => {
+                ''classification_type'': ''What type of document is this? Classify as one of: Invoice, Evidence Image, Medical Bill, Insurance Claim, Policy Document, Correspondence, Legal Document, Financial Statement, Other'',
+                ''description'': ''Provide a brief description of this document.'',
+                ''business_context'': ''What is the business context of this document?'',
+                ''document_purpose'': ''What is the primary purpose of this document?''
+            },
+            scores => TRUE
+        ) AS classification_data
     )
     SELECT 
         OBJECT_CONSTRUCT(
             ''success'', TRUE,
             ''file_name'', file_name,
-            ''classification_type'', classification_data[0]:answer::STRING,
-            ''description'', classification_data[1]:answer::STRING,
-            ''business_context'', classification_data[2]:answer::STRING,
-            ''document_purpose'', classification_data[3]:answer::STRING,
+            ''classification_type'', COALESCE(NULLIF(classification_data:response:classification_type::STRING, ''None''), ''Other''),
+            ''description'', COALESCE(NULLIF(classification_data:response:description::STRING, ''None''), ''''),
+            ''business_context'', COALESCE(NULLIF(classification_data:response:business_context::STRING, ''None''), ''''),
+            ''document_purpose'', COALESCE(NULLIF(classification_data:response:document_purpose::STRING, ''None''), ''''),
             ''confidence_score'', (
-                classification_data[0]:score::NUMBER + 
-                classification_data[1]:score::NUMBER + 
-                classification_data[2]:score::NUMBER + 
-                classification_data[3]:score::NUMBER
+                COALESCE(classification_data:scoring:scores:classification_type:score::FLOAT, 0) +
+                COALESCE(classification_data:scoring:scores:description:score::FLOAT, 0) +
+                COALESCE(classification_data:scoring:scores:business_context:score::FLOAT, 0) +
+                COALESCE(classification_data:scoring:scores:document_purpose:score::FLOAT, 0)
             ) / 4,
             ''classification_timestamp'', CURRENT_TIMESTAMP(),
             ''full_classification_data'', classification_data
-        ) as result
+        ) AS result
     FROM classification_result
 ';
 
